@@ -7,7 +7,8 @@ function [X_chan, subjIDs, chanNames, featNames, y] = load_channel_cube(mat_path
 %     chanNames  [nChan x 1]             channel names
 %     featNames  [nFeat x 1]             feature/band names (e.g. Rel_Alpha)
 %     pctHAMD    [nSub x 1]              outcome (percent HAMD reduction)
-S = load(mat_path);
+if isstruct(mat_path); S=mat_path; else; S=load(mat_path); end
+if isfield(S,'X_chan'); S=struct('channel_data',S); end
 if isfield(S,'channel_data')
     channel_data = S.channel_data;
 else

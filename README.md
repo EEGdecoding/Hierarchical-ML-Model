@@ -1,148 +1,194 @@
-# Hierarchical-ML-Model
-
-MATLAB code for the **nested-LOSOCV hierarchical model** used to derive a
-resting-state EEG signature that predicts response to **accelerated continuous
-theta-burst stimulation (acTBS)** in adolescent depression.
+# Hierarchical EEG model: nested LOSO and full-pipeline permutation
 
 > Xiaoli Liu\*, Yan Liang\*, Wenwu Zhang\*, Wenlong Wang\*, Siyi Zhu\*, Fang Cheng,
 > Yiyun Gong, Xinyu Yang, Guangxue Li, Changzhou Hu, Hongyi Zhi, Junlin Liu,
 > Jiangfeng Shi, Zhenzhen Zhu, Shasha Hu, Shujun Wang, Jun Fu,
 > Dongsheng Zhou†, Wei Wu†.
-> *A Machine-Learning-Based Electroencephalographic Signature Predicts and Tracks
-> Response to Accelerated Continuous Theta-Burst Stimulation in Adolescent
-> Depression.* (\* equal contribution, † corresponding authors)
+> *Accelerated Continuous Theta-Burst Stimulation for Adolescent Depression: A Randomized Trial and an EEG Signature of Treatment Response.* (\* equal contribution, † corresponding authors)
 
----
+Code for the current two-level nested leave-one-subject-out (LOSO) hierarchical
+regression model, optional same-inner Youden classification, and full-pipeline
+outcome permutation. The native reference uses MATLAB R2023b. The optimized
+Python backend follows the same model rules and supports the study dimensions.
 
-## Model overview
+This is a **code-only release**. No participant data, subject ID lists, clinical
+tables, EEG arrays, individual predictions, real-data null distributions,
+trained coefficients, or locked models are included. Examples generate new
+synthetic data at runtime. Synthetic outputs do not reproduce study results.
 
-![Hierarchical model overview](src/Model.png)
+## Model and validation rules
 
-The outcome is the **percentage improvement in HAMD** after treatment
-(`pctHAMD`). The signature is built from two levels of resting-state EEG
-features, and every hyper-parameter is chosen inside a **nested
-leave-one-subject-out cross-validation (LOSOCV)**, so each subject's prediction
-is genuinely out-of-fold.
+The target is continuous Day-11 HAMD-17 percentage improvement (pctHAMD).
+Inputs are already prepared log10 relative-power features for delta, theta,
+alpha, beta and gamma. Spectral feature extraction is outside this package.
 
-**Outer loop (performance assessment).** Leave one subject out and produce one
-honest out-of-fold prediction per subject.
+1. Outer LOSO leaves out one participant for evaluation.
+2. In each outer training set, inner LOSO selects one ROI per candidate band
+   by the MSE of univariate regression with an intercept.
+3. With that ROI fixed within the band, each inner training fold refits the ROI
+   regression and fits channel LASSO to its in-sample residuals. Channel mean
+   imputation and sample-SD standardization use that training fold only.
+4. The band/lambda pair minimizes fused inner-validation MSE over five bands
+   and `logspace(-4,1.5,25)`. The original rule is preserved: inner LASSO fits
+   with more than10 nonzero coefficients are excluded from that candidate's
+   MSE; at least `max(5,ceil(0.60*n_train))` valid validation predictions are
+   required. The MSE denominator is candidate-specific. It is not silently
+   replaced by complete-fold averaging or a stricter sparsity rule.
+5. The selected model is refitted on all outer-training participants. Its
+   prediction is ROI regression plus channel residual prediction. There is
+   no additional coefficient-count cap on this refit.
 
-**Inner loop (hyper-parameter selection, on the outer-training subjects only).**
+For the35-person discovery design this means34 outer-training participants and
+33 participants per inner fit. Native LASSO settings are `Standardize=false`
+(features are already standardized), `Intercept=true`, `RelTol=1e-4` and
+`MaxIter=1e5`. No group-level significance filter is used to select features.
 
-| Level | What it does | Selection rule |
-|-------|--------------|----------------|
-| **Band** | frequency band as top-level hyper-parameter (δ, θ, α, β, γ) | fused inner-LOSO MSE |
-| **Stage 1 — ROI level** | univariate linear regression `ŷ_ROI = b₀ + b₁·ROI` on the single best ROI | inner-LOSO ROI-only MSE |
-| **Stage 2 — Channel level** | LASSO on the channel features to fit the ROI residual `e = y − ŷ_ROI` | inner-LOSO fused MSE over a λ grid |
-| **Fused prediction** | `ŷ = ŷ_ROI + ê` | — |
+## Optional same-inner Youden classification
 
-After the outer loop, the same procedure is re-run on the **full cohort** to
-give the final signature: the selected band, ROI, univariate ROI regression and
-the channel-level LASSO weights.
+After selecting the outer-training hyperparameters, **all34** corresponding
+inner-validation scores enter threshold learning, including scores excluded
+from candidate-MSE averaging by the sparsity rule. Scores are conditional on
+the selected hyperparameters; they are not a further end-to-end tuned cross-fit.
+The same inner loop serves selection and threshold learning. There is no third
+CV level.
 
-On the full discovery cohort (N = 35) the pipeline yields **Pearson r = 0.657**
-between out-of-fold predictions and true `pctHAMD`, with the δ band and a left
-temporal ROI consistently selected.
+Response is `pctHAMD>=50`. Observed-score thresholds are scanned in descending
+order; the first strict maximum of `TP/n_positive-FP/n_negative` is retained.
+An outer OOF score at or above its fold threshold is positive. The held-out
+outcome is excluded from fitting, selection and threshold learning.
 
----
+Classification requires at least two participants in each response class.
+Use `--no-classification` (Python) or `cfg.classify=false` (MATLAB) for continuous
+prediction alone. No full-sample/deployment threshold is calculated here.
 
-## Requirements
+## Full-pipeline permutation
 
-- MATLAB (tested on **R2022b**) with the **Statistics and Machine Learning
-  Toolbox** (`lasso`, `corr`, `tinv`).
+Each permutation shuffles **continuous pctHAMD outcomes across participants**.
+All outcome-dependent ROI/band/lambda selections, ROI and residual fits, inner
+validation predictions, outer scores and enabled Youden thresholds are repeated.
+For classification the response labels are rederived from each permuted target.
+Only X-dependent sufficient statistics are cached. Fixed OOF-score shuffling is
+not used.
 
-## Quick start
+The continuous statistic is Pearson r with a two-sided alternative:
+
+`p_r = (1 + count(abs(r_null)>=abs(r_observed))) / (B+1)`.
+
+For enabled classification, balanced accuracy is the statistic with a one-sided
+greater alternative:
+
+`p_BA = (1 + count(BA_null>=BA_observed)) / (B+1)`.
+
+The implementation uses a1e-12 comparison tolerance for the discrete BA
+statistic, as in the analysis. The default is5000 permutations and seed20261121.
+Failures halt the run; permutations are not silently discarded. These p values
+address their respective statistics, not independent validation, causal treatment
+selection, or uncertainty intervals for performance or thresholds.
+
+The Python backend uses `numpy.random.default_rng` (PCG64), matching the analysis
+permutation-generation algorithm. MATLAB uses Twister by default; the same
+integer seed does not imply identical permutations across these algorithms.
+Supply `perm_cfg.indices` (B-by-N, one-based) to the native function to use an
+externally generated schedule. For the study-compatible fast implementation,
+use the Python entry point and its default seed.
+
+## Python quick start
+
+Tested dependencies: Python3.10, NumPy1.26.0, SciPy1.11.3, Numba0.61.2,
+and h5py3.10.0 for MAT v7.3 input.
+Create a virtual environment and install:
+
+```sh
+python -m pip install -r requirements.txt
+python run_model.py --synthetic --permutations 2 --threads 2 --output outputs/synthetic_smoke
+```
+
+For user-supplied private arrays:
+
+```sh
+python run_model.py --input PRIVATE_INPUT.npz --permutations 5000 --threads 8 --output PRIVATE_OUTPUT
+```
+
+`PRIVATE_INPUT.npz` or `.mat` must contain:
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| XR |35 x17 x5 | ROI log10-relative-power features |
+| XC |35 x121 x5 | Channel log10-relative-power features |
+| y |35 | Continuous pctHAMD target |
+| ids |35, optional | Unique row IDs; not written by default |
+
+Bands must be ordered delta/theta/alpha/beta/gamma. Keep participant and channel
+orders consistent. The optimized backend intentionally checks these dimensions
+and requires finite arrays. It does not apply global data imputation.
+
+The existing two-MAT-file interface is also accepted:
+
+```sh
+python run_model.py --roi PRIVATE_ROI.mat --channels PRIVATE_CHANNEL.mat --permutations 5000 --output PRIVATE_OUTPUT
+```
+
+The ROI file contains `roi_data` with `X_roi`, `subjIDs`, `roiNames`, `featNames`
+and `pctHAMD`; the channel file contains `channel_data` with `X_chan`, `subjIDs`,
+`chanNames`, `featNames` and `pctHAMD`. Features may include additional bands or
+measures; the five `Rel_*` slices are matched by name. IDs are matched in ROI
+order. MAT v7/v7.3 numeric arrays and the feature-cube cell/string metadata are
+supported. Duplicate keys and outcome conflicts are rejected.
+
+Use `--permutations 0` for training only. Add `--resume` with unchanged inputs,
+source, seed and configuration to resume a checkpoint. `--include-ids` explicitly
+includes supplied IDs in local outputs; keep such outputs private.
+
+Outputs include per-fold scores/parameters, selected-candidate inner scores,
+observed performance, permutation null statistics, p values, seeds, fingerprints
+and failure/completion records. No bootstrap confidence intervals are calculated
+by this package.
+
+## MATLAB quick start
+
+MATLAB R2023b and the Statistics and Machine Learning Toolbox are required.
 
 ```matlab
-% from the repository root, in MATLAB
-run_example
+run_example                         % generates10 synthetic participants
+addpath('src')
+cfg=struct('classify',true,'verbose',true);
+OUT=train_hierarchical_model(roi_mat,channel_mat,cfg);
+P=full_pipeline_permutation(roi_mat,channel_mat,cfg, ...
+    struct('n_perm',5000,'seed',20261121));
 ```
 
-This trains the model on the shipped 10-subject example cohort, prints the
-internal nested-LOSO metrics, and writes results to `example_output/`
-(per-fold prediction table, channel-stability table, and a scatter plot).
+Inputs may be MAT paths or the corresponding structs. The native backend
+supports other sample sizes/dimensions meeting its validity rules. Native
+full-pipeline permutation is much slower than the optimized backend.
+`run_full_pipeline_permutation` additionally saves results to a supplied private
+output directory.
 
-> **Note.** The 10-subject example is a de-identified **smoke test** so the code
-> runs in seconds; it is *not* expected to reproduce the paper's `r = 0.657`,
-> which requires the full N = 35 discovery cohort.
+## Backend correspondence and checks
 
----
+The native model uses MATLAB coordinate-descent LASSO; the optimized model uses
+LARS homotopy for the same convex objective. Band, ROI, lambda and validity rules
+are preserved. Small numerical differences can arise from solver tolerance,
+floating point, feature order and near-tied criteria. Use one backend consistently
+for an observed statistic and its null distribution. Do not combine a fixed-score
+permutation p value with a full-pipeline label.
 
-## Repository layout
-
-```
-Hierarchical-EEG-Signature/
-├── run_example.m                     % end-to-end example driver
-├── src/
-│   ├── train_hierarchical_model.m    % nested LOSOCV + final signature
-│   ├── load_roi_cube.m               % load the ROI feature cube
-│   ├── load_channel_cube.m           % load the channel feature cube
-│   ├── normalize_subject_ids.m       % subject-ID handling
-│   ├── normalize_string_keys.m       % robust name/ID matching
-│   └── make_signature_scatter.m      % predicted-vs-true scatter figure
-├── example_data/
-│   ├── roi_feature_cube_example.mat      % 10 subjects × 17 ROIs × 10 features
-│   └── channel_feature_cube_example.mat  % 10 subjects × 121 channels × 11 features
-└── example_output/                   % created when you run the example
+```sh
+python tests/test_synthetic.py
 ```
 
-`train_hierarchical_model` is the whole model: the outer + inner loops, Stage 1
-(ROI level) and Stage 2 (channel level), the internal nested-LOSO metrics, and
-the final signature refit on all subjects. It returns a struct `OUT`; the main
-fields are:
+The synthetic tests check held-out-outcome exclusion, safe candidate pruning,
+and batch-permutation agreement with full individual refits. Local validation
+against private study inputs is performed outside the release; no such inputs or
+individual outputs are shipped.
 
-| field | meaning |
-|-------|---------|
-| `pred_fused` | out-of-fold fused prediction per subject |
-| `r`, `perm_p`, `RMSE`, `NRMSE`, `MAE`, `R2` | internal nested-LOSO metrics |
-| `per_fold` | per-fold selected band / ROI / λ / #channels |
-| `channel_stability` | how often each channel was selected across folds |
-| `final_model` | selected band, ROI, and channel weights (refit on all) |
+## Uploading and privacy
 
----
+Upload the source-folder contents to the repository root. Runtime-generated
+data, outputs and caches are excluded by `.gitignore` and are not part of the
+distributed ZIP. Git ignore rules do not remove files already tracked in an
+existing repository; inspect tracked files before publishing an update.
+Do not upload private feature cubes, ID mappings, predictions, null arrays or
+fitted coefficients. The synthetic generators draw new random arrays without
+reading study data. See `PRIVACY.md`.
 
-## Data format
-
-Each cohort is described by two MAT files. The **ROI** file holds a struct
-`roi_data`; the **channel** file holds a struct `channel_data`.
-
-`roi_data`
-| field | size | meaning |
-|-------|------|---------|
-| `X_roi` | `nSub × nROI × nFeat` | ROI-level features |
-| `subjIDs` | `nSub × 1` | subject identifiers |
-| `roiNames` | `nROI × 1` | ROI names (e.g. `LefttemporalA`) |
-| `featNames` | `nFeat × 1` | feature/band names (e.g. `Rel_Delta`) |
-| `pctHAMD` | `nSub × 1` | outcome (percent HAMD reduction) |
-
-`channel_data`
-| field | size | meaning |
-|-------|------|---------|
-| `X_chan` | `nSub × nChan × nFeat` | channel-level features |
-| `subjIDs` | `nSub × 1` | subject identifiers |
-| `chanNames` | `nChan × 1` | channel names |
-| `featNames` | `nFeat × 1` | feature/band names |
-| `pctHAMD` | `nSub × 1` | outcome (percent HAMD reduction) |
-
-Features here are absolute/relative band power (`Abs_*`, `Rel_*`) for delta,
-theta, alpha, beta and gamma. By default the model searches the relative-power
-bands (`Rel_Delta … Rel_Gamma`); this is configurable via `cfg.target_feats`.
-
-### Configuration (`cfg` passed to `train_hierarchical_model`)
-
-| field | default | meaning |
-|-------|---------|---------|
-| `target_feats` | `["Rel_Delta" … "Rel_Gamma"]` | candidate bands |
-| `lambda_grid` | `logspace(-4, 1.5, 25)` | LASSO λ grid |
-| `max_nonzero` | `10` | cap on selected channels |
-| `n_perm` | `5000` | permutations for the r p-value |
-| `rng_seed` | `222` | random seed |
-
----
-
-## Data statement. 
-No real participant data are shared here, as the study data are not yet public. The files in example_data/ are simulated (identical structure and variable names to the study, but randomly generated values) and are provided only to make the code runnable; they do not reproduce the paper's results. Real data are available from the corresponding authors on reasonable request, subject to ethics and data-sharing agreements.
-
-## License
-
-Released under the MIT License (see `LICENSE`).
+Released under the MIT License.

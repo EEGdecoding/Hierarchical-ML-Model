@@ -1,76 +1,25 @@
-function OUT = train_hierarchical_model(roi_mat_path, chan_mat_path, cfg)
-% TRAIN_HIERARCHICAL_MODEL  Nested-LOSOCV hierarchical EEG-signature model.
-%
-%   Implements the discovery-cohort model of:
-%   "A Machine-Learning-Based Electroencephalographic Signature Predicts and
-%    Tracks Response to Accelerated Continuous Theta-Burst Stimulation in
-%    Adolescent Depression".
-%
-%   The model predicts the percentage improvement in HAMD (pctHAMD) from
-%   resting-state EEG features using a two-stage hierarchy, with all
-%   hyper-parameters chosen inside a nested leave-one-subject-out
-%   cross-validation (LOSOCV):
-%
-%     OUTER loop  (performance assessment)
-%        leave one subject out -> produce one honest out-of-fold prediction
-%        per subject.
-%
-%     INNER loop  (hyper-parameter selection, run only on the outer-training
-%                  subjects)
-%        Band level   : the frequency band is treated as the top-level
-%                        hyper-parameter and chosen by the fused inner-LOSO MSE.
-%        Stage 1 (ROI level)     : for each candidate band, a single best ROI
-%                        is chosen by inner-LOSO ROI-only MSE, then a univariate
-%                        linear regression  yhat_roi = b0 + b1 * ROI  is fit.
-%        Stage 2 (Channel level) : the ROI residual  e = y - yhat_roi  is fit
-%                        with a LASSO over the channel features; lambda is
-%                        chosen by fused inner-LOSO MSE.
-%        Fused prediction        :  yhat = yhat_roi + ehat.
-%
-%   After the outer loop, the same selection procedure is re-run on the FULL
-%   cohort to give the final signature (selected band, ROI, univariate ROI
-%   regression and channel weights).
-%
-%   USAGE
-%     OUT = train_hierarchical_model(roi_mat_path, chan_mat_path)
-%     OUT = train_hierarchical_model(roi_mat_path, chan_mat_path, cfg)
-%
-%   INPUTS
-%     roi_mat_path   path to a MAT file with a struct 'roi_data' holding:
-%                      X_roi      [nSub x nROI  x nFeat]
-%                      subjIDs    [nSub x 1] string/char
-%                      roiNames   [nROI x 1]  string/char
-%                      featNames  [nFeat x 1] string/char  (e.g. Rel_Alpha)
-%                      pctHAMD    [nSub x 1]  outcome (% HAMD reduction)
-%     chan_mat_path  path to a MAT file with a struct 'channel_data' holding:
-%                      X_chan     [nSub x nChan x nFeat]
-%                      subjIDs, chanNames, featNames, pctHAMD  (as above)
-%     cfg            optional struct, see DEFAULT_CFG below.
-%
-%   OUTPUT (struct OUT), main fields
-%     subjIDs, y_true
-%     pred_fused        out-of-fold fused prediction per subject
-%     pred_roi, pred_res
-%     r, perm_p, RMSE, NRMSE, MAE, R2      internal nested-LOSO metrics
-%     per_fold                             table of per-fold band/ROI/lambda
-%     channel_stability                    channel selection frequency table
-%     final_model                          band/ROI/channel weights refit on all
-%
-%   See also LOAD_ROI_CUBE, LOAD_CHANNEL_CUBE, MAKE_SIGNATURE_SCATTER.
-
+function OUT = train_hierarchical_model(roi_source, chan_source, cfg)
+% Two-level nested LOSO regression and optional same-inner Youden classification.
+% Sources are feature-cube MAT paths or structs (see README). Features must
+% already be log10 relative power. No locked/full-sample model is fitted.
+% Model permutations are handled separately by full_pipeline_permutation.
+% Inner MSE retains the original <=10 nonzero / >=60% valid-fold rule;
+% outer refits have no additional coefficient-count restriction.
 if nargin < 3 || isempty(cfg); cfg = struct(); end
 cfg = fill_default_cfg(cfg);
 rng(cfg.rng_seed, 'twister');
 
 %% ---------- Load & align the two feature cubes ----------
-[X_roi_raw, subjIDs_roi_raw, roiNames, roi_featNames, y_roi] = load_roi_cube(roi_mat_path);
-[X_chan_raw, subjIDs_chan_raw, chanNames, chan_featNames, y_chan] = load_channel_cube(chan_mat_path);
+[X_roi_raw, subjIDs_roi_raw, roiNames, roi_featNames, y_roi] = load_roi_cube(roi_source);
+[X_chan_raw, subjIDs_chan_raw, chanNames, chan_featNames, y_chan] = load_channel_cube(chan_source);
 
 [nSub_roi,~,~]  = size(X_roi_raw);
 [nSub_chan,~,~] = size(X_chan_raw);
 [subjIDs_roi,  subjKey_roi]  = normalize_subject_ids(subjIDs_roi_raw,  nSub_roi,  "SUB");
 [subjIDs_chan, subjKey_chan] = normalize_subject_ids(subjIDs_chan_raw, nSub_chan, "SUB");
 
+assert(numel(unique(subjKey_roi))==numel(subjKey_roi),'Duplicate ROI IDs.');
+assert(numel(unique(subjKey_chan))==numel(subjKey_chan),'Duplicate channel IDs.');
 [~, ia_roi, ia_chan] = intersect(subjKey_roi, subjKey_chan, 'stable');
 if isempty(ia_roi)
     error('ROI and channel cubes share no common subject IDs.');
@@ -81,12 +30,13 @@ y       = y_roi(ia_roi);
 subjIDs = subjIDs_roi(ia_roi);
 y_chan_al = y_chan(ia_chan);
 if any(abs(y - y_chan_al) > 1e-8 & isfinite(y) & isfinite(y_chan_al))
-    warning('ROI and channel outcomes differ; using the ROI pctHAMD.');
+    error('ROI and channel outcomes differ.');
 end
 
 roiNames  = string(roiNames(:));
 chanNames = string(chanNames(:));
 nSub  = numel(y);
+assert(nSub>=7 && all(isfinite(y)),'At least seven finite outcomes are required.');
 nROI  = size(X_roi,2);
 nChan = size(X_chan,2);
 
@@ -109,6 +59,10 @@ best_lambda= nan(nSub,1);
 nnz_chan   = nan(nSub,1);
 beta_cell  = cell(nSub,1);
 chan_mask  = false(nSub, nChan);
+inner_scores = nan(nSub,nSub);
+inner_nonzero = nan(nSub,nSub);
+valid_inner = nan(nSub,1);
+selected_inner_mse = nan(nSub,1);
 
 for i = 1:nSub
     tr = true(nSub,1); tr(i) = false;
@@ -128,6 +82,10 @@ for i = 1:nSub
     nnz_chan(i)   = fold.nnz;
     beta_cell{i}  = fold.beta_full;
     chan_mask(i,:)= fold.beta_full ~= 0;
+    inner_scores(i,tr) = fold.inner_scores(:)';
+    inner_nonzero(i,tr) = fold.inner_nonzero(:)';
+    valid_inner(i) = fold.valid_inner;
+    selected_inner_mse(i) = fold.inner_mse;
 
     if cfg.verbose
         fprintf('  fold %02d/%02d | band %-10s | ROI %-28s | lambda %.4g | nnz %d | y %.1f -> yhat %.1f\n', ...
@@ -138,11 +96,7 @@ end
 
 %% ---------- Internal nested-LOSO regression metrics ----------
 good = isfinite(pred_fused) & isfinite(y);
-[r, perm_p, RMSE, NRMSE, MAE, R2] = regression_metrics(y(good), pred_fused(good), cfg.n_perm);
-
-%% ---------- Re-select on the full cohort: final signature ----------
-final_model = fit_final_model(X_roi, X_chan, y, roiNames, chanNames, ...
-    roi_featNames, chan_featNames, roi_feat_idx, chan_feat_idx, cfg);
+[r, RMSE, NRMSE, MAE, R2] = regression_metrics(y(good), pred_fused(good));
 
 %% ---------- Package output ----------
 bandName = strings(nSub,1); roiName = strings(nSub,1);
@@ -158,7 +112,6 @@ OUT.pred_fused  = pred_fused;
 OUT.pred_roi    = pred_roi;
 OUT.pred_res    = pred_res;
 OUT.r           = r;
-OUT.perm_p      = perm_p;
 OUT.RMSE        = RMSE;
 OUT.NRMSE       = NRMSE;
 OUT.MAE         = MAE;
@@ -172,8 +125,14 @@ OUT.per_fold    = table((1:nSub)', subjIDs(:), y(:), ...
     'yhat_roi','rhat_channel','yhat_fused','BandIndex','BandName', ...
     'ROIIndex','ROIName','lambda','nnz_channel'});
 OUT.channel_stability = channel_stability_table(beta_cell, chan_mask, chanNames);
-OUT.final_model = final_model;
-OUT.cfg         = cfg;
+OUT.inner_scores = inner_scores;
+OUT.inner_nonzero = inner_nonzero;
+OUT.valid_inner = valid_inner;
+OUT.selected_inner_mse = selected_inner_mse;
+if cfg.classify
+    OUT.classification = classify_inner_youden(y,pred_fused,inner_scores);
+end
+OUT.cfg = cfg;
 end
 
 
@@ -187,7 +146,7 @@ d = struct();
 d.target_feats = ["Rel_Delta","Rel_Theta","Rel_Alpha","Rel_Beta","Rel_Gamma"];
 d.lambda_grid  = logspace(-4, 1.5, 25);   % LASSO lambda search grid
 d.max_nonzero  = 10;                        % cap on selected channels
-d.n_perm       = 5000;                      % permutations for the r p-value
+d.classify     = true;                      % same-inner Youden classification
 d.rng_seed     = 222;
 d.verbose      = true;
 fn = fieldnames(d);
@@ -227,6 +186,8 @@ nLam  = numel(cfg.lambda_grid);
 
 band_lambda_mse = nan(nBand, nLam);
 band_roi        = nan(nBand,1);
+all_inner = cell(nBand,1);
+all_nonzero = cell(nBand,1);
 
 % ----- INNER loop: choose band, ROI (Stage 1) and lambda (Stage 2) -----
 for b = 1:nBand
@@ -237,8 +198,9 @@ for b = 1:nBand
     if ~isfinite(roiBest); continue; end
     band_roi(b) = roiBest;
 
-    band_lambda_mse(b,:) = stage2_tune_lambda( ...       % Stage 2 residual LASSO inner LOSO
-        Xroi_b, Xch_b, y_tr, roiBest, cfg.lambda_grid, cfg.max_nonzero)';
+    [mse_now, all_inner{b}, all_nonzero{b}] = stage2_tune_lambda( ...
+        Xroi_b, Xch_b, y_tr, roiBest, cfg.lambda_grid, cfg.max_nonzero);
+    band_lambda_mse(b,:) = mse_now';
 end
 if all(~isfinite(band_lambda_mse(:))); return; end
 
@@ -246,6 +208,10 @@ if all(~isfinite(band_lambda_mse(:))); return; end
 [~, idx] = safe_nanargmin(band_lambda_mse);
 [b_best, l_best] = ind2sub(size(band_lambda_mse), idx);
 roi_best = band_roi(b_best);
+selected_scores=all_inner{b_best}(:,l_best);
+selected_nonzero=all_nonzero{b_best}(:,l_best);
+selected_valid=sum(isfinite(selected_scores)&selected_nonzero<=cfg.max_nonzero);
+selected_mse=band_lambda_mse(b_best,l_best);
 
 % ----- Refit on outer-training subjects with the selected hyper-params -----
 Xroi_b_tr = squeeze(Xroi_tr3d(:,:,roi_feat_idx(b_best)));
@@ -271,7 +237,7 @@ xch_te = xchan_te2d(:, chan_feat_idx(b_best))';
 gr = isfinite(resid_tr);
 if nnz(gr) < 5
     fold = pack_fold(yhat_roi_te, yhat_roi_te, 0, b_best, roi_best, ...
-        cfg.lambda_grid(l_best), zeros(nChan,1));
+        cfg.lambda_grid(l_best), zeros(nChan,1), selected_scores, selected_nonzero, selected_valid, selected_mse);
     return;
 end
 [B, FitInfo] = lasso(Xz_tr(gr,:), resid_tr(gr), ...
@@ -281,14 +247,15 @@ beta = B(:,1);
 rhat_te = Xz_te * beta + FitInfo.Intercept(1);
 
 fold = pack_fold(yhat_roi_te + rhat_te, yhat_roi_te, rhat_te, ...
-    b_best, roi_best, cfg.lambda_grid(l_best), beta);
+    b_best, roi_best, cfg.lambda_grid(l_best), beta, selected_scores, selected_nonzero, selected_valid, selected_mse);
 end
 
 
-function fold = pack_fold(yhat_fused, yhat_roi, rhat, band_idx, roi_idx, lambda, beta_full)
+function fold = pack_fold(yhat_fused, yhat_roi, rhat, band_idx, roi_idx, lambda, beta_full, inner_scores, inner_nonzero, valid_inner, inner_mse)
 fold = struct('yhat_fused',yhat_fused,'yhat_roi',yhat_roi,'rhat',rhat, ...
     'band_idx',band_idx,'roi_idx',roi_idx,'lambda',lambda, ...
-    'nnz',nnz(beta_full),'beta_full',beta_full);
+    'nnz',nnz(beta_full),'beta_full',beta_full,'inner_scores',inner_scores, ...
+    'inner_nonzero',inner_nonzero,'valid_inner',valid_inner,'inner_mse',inner_mse);
 end
 
 
@@ -318,12 +285,14 @@ if all(~isfinite(mse)); roi_idx = NaN; else; [~, roi_idx] = safe_nanargmin(mse);
 end
 
 
-function lambda_mse = stage2_tune_lambda(Xroi_band, Xch_band, y, roi_idx, lambda_grid, max_nonzero)
+function [lambda_mse, all_oof, nonzero_counts] = stage2_tune_lambda(Xroi_band, Xch_band, y, roi_idx, lambda_grid, max_nonzero)
 % STAGE2_TUNE_LAMBDA  With the ROI fixed, tune the residual-LASSO lambda by
 % leave-one-subject-out fused-prediction MSE.  Returns MSE per lambda.
 n = numel(y);
 nLam = numel(lambda_grid);
 oof = nan(n, nLam);
+all_oof = nan(n,nLam);
+nonzero_counts = nan(n,nLam);
 for k = 1:n
     tr = true(n,1); tr(k) = false;
     yt = y(tr);
@@ -349,8 +318,10 @@ for k = 1:n
     end
     for l = 1:nLam
         beta = B(:,l);
+        nonzero_counts(k,l)=nnz(beta);
+        all_oof(k,l)=yhat_roi_va + (Xz_va * beta + FitInfo.Intercept(l));
         if nnz(beta) > max_nonzero; continue; end
-        oof(k,l) = yhat_roi_va + (Xz_va * beta + FitInfo.Intercept(l));
+        oof(k,l) = all_oof(k,l);
     end
 end
 lambda_mse = nan(nLam,1);
@@ -363,88 +334,12 @@ end
 end
 
 
-function fm = fit_final_model(X_roi, X_chan, y, roiNames, chanNames, roi_featNames, chan_featNames, roi_feat_idx, chan_feat_idx, cfg)
-% FIT_FINAL_MODEL  Re-run band/ROI/lambda selection on the FULL cohort and fit
-% the final signature: selected band, ROI, univariate ROI regression and the
-% channel-level LASSO weights.
-nBand = numel(cfg.target_feats);
-nChan = size(X_chan,2);
-nLam  = numel(cfg.lambda_grid);
-
-band_lambda_mse = nan(nBand, nLam);
-band_roi = nan(nBand,1);
-for b = 1:nBand
-    Xroi_b = squeeze(X_roi(:,:,roi_feat_idx(b)));
-    Xch_b  = squeeze(X_chan(:,:,chan_feat_idx(b)));
-    roiBest = stage1_select_roi(Xroi_b, y);
-    if ~isfinite(roiBest); continue; end
-    band_roi(b) = roiBest;
-    band_lambda_mse(b,:) = stage2_tune_lambda(Xroi_b, Xch_b, y, roiBest, cfg.lambda_grid, cfg.max_nonzero)';
-end
-if all(~isfinite(band_lambda_mse(:)))
-    error('Final model selection failed: no finite fused CV-MSE on the full cohort.');
-end
-[~, idx] = safe_nanargmin(band_lambda_mse);
-[b_best, l_best] = ind2sub(size(band_lambda_mse), idx);
-roi_best = band_roi(b_best);
-lambda   = cfg.lambda_grid(l_best);
-
-% Stage 1 univariate fit on the full cohort
-Xroi_b = squeeze(X_roi(:,:,roi_feat_idx(b_best)));
-xr = Xroi_b(:, roi_best);
-g  = isfinite(xr) & isfinite(y);
-b_roi = [ones(nnz(g),1), xr(g)] \ y(g);
-yhat_roi = nan(numel(y),1);
-yhat_roi(g) = [ones(nnz(g),1), xr(g)] * b_roi;
-resid = y - yhat_roi;
-
-% Stage 2 residual LASSO on the full cohort (store imputation / z-score stats)
-Xch_b = squeeze(X_chan(:,:,chan_feat_idx(b_best)));
-mu_imp = mean(Xch_b, 1, 'omitnan'); mu_imp(~isfinite(mu_imp)) = 0;
-for c = 1:nChan
-    bad = ~isfinite(Xch_b(:,c));
-    if any(bad); Xch_b(bad,c) = mu_imp(c); end
-end
-mu_z = mean(Xch_b,1);
-sd_z = std(Xch_b,0,1); sd_z(sd_z==0 | ~isfinite(sd_z)) = 1;
-Xz = (Xch_b - mu_z) ./ sd_z;
-gr = isfinite(resid);
-[Bf, FitInfof] = lasso(Xz(gr,:), resid(gr), ...
-    'Lambda', lambda, 'Standardize', false, ...
-    'Intercept', true, 'RelTol', 1e-4, 'MaxIter', 1e5);
-
-fm = struct();
-fm.band_name  = cfg.target_feats(b_best);
-fm.lambda     = lambda;
-fm.roi_name   = roiNames(roi_best);
-fm.b_roi      = b_roi;            % [b0; b1] univariate ROI model
-fm.mu_imp     = mu_imp;          % channel imputation means
-fm.mu_z       = mu_z;            % channel z-score means
-fm.sd_z       = sd_z;            % channel z-score sds
-fm.beta       = Bf(:,1);         % channel LASSO weights
-fm.b0_res     = FitInfof.Intercept(1);
-fm.nnz        = nnz(Bf(:,1));
-fm.chanNames  = chanNames;
-% list the selected channels and their weights
-sel = find(Bf(:,1) ~= 0);
-fm.selected_channels = table(chanNames(sel), Bf(sel,1), ...
-    'VariableNames', {'ChanName','Weight'});
-end
-
-
-function [r, p_perm, RMSE, NRMSE, MAE, R2] = regression_metrics(yt, yp, n_perm)
-% REGRESSION_METRICS  Pearson r (+ permutation p), RMSE, NRMSE (vs leave-one-out
-% mean predictor), MAE and R^2.
-r = NaN; p_perm = NaN; RMSE = NaN; NRMSE = NaN; MAE = NaN; R2 = NaN;
+function [r, RMSE, NRMSE, MAE, R2] = regression_metrics(yt, yp)
+% Continuous OOF metrics. Full-pipeline p values are computed separately.
+r = NaN; RMSE = NaN; NRMSE = NaN; MAE = NaN; R2 = NaN;
 n = numel(yt);
 if n < 3; return; end
 r = corr(yp, yt, 'Type','Pearson');
-rng(333);
-rp = zeros(n_perm,1);
-for k = 1:n_perm
-    rp(k) = corr(yp, yt(randperm(n)), 'Type','Pearson');
-end
-p_perm = mean(abs(rp) >= abs(r));
 RMSE = sqrt(mean((yt-yp).^2));
 null = nan(n,1);
 for j = 1:n

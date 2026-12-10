@@ -7,7 +7,8 @@ function [X_roi, subjIDs, roiNames, featNames, y] = load_roi_cube(mat_path)
 %     roiNames   [nROI x 1]             ROI names
 %     featNames  [nFeat x 1]            feature/band names (e.g. Rel_Alpha)
 %     pctHAMD    [nSub x 1]             outcome (percent HAMD reduction)
-S = load(mat_path);
+if isstruct(mat_path); S=mat_path; else; S=load(mat_path); end
+if isfield(S,'X_roi'); S=struct('roi_data',S); end
 if isfield(S,'roi_data')
     roi_data = S.roi_data;
 else
