@@ -1,6 +1,21 @@
 # Release validation
 
-The delivered source passed these checks before packaging:
+## MATLAB example and Python comparison
+
+The MATLAB R2022b example and the optimized Python CLI were run on the same two bundled MAT files. Their 35 IDs, outcomes and feature arrays were also checked against the seeded Python generator. The table reports agreement for this simulated cohort.
+
+| Comparison across the 35 outer folds | Result |
+| --- | --- |
+| Selected band, ROI, penalty and number of nonzero channels | Matched in every fold |
+| Predicted response class | 35 of 35 matched |
+| Largest absolute difference in predicted improvement | 0.000049 percentage points |
+| Largest absolute difference in Youden threshold | 0.000222 percentage points or less |
+
+The MATLAB driver produced both CSV tables and both scatter plot formats. A separate small MATLAB simulation compared one supplied permutation against an independent refit of the permuted outcomes. The Python CLI completed two full-pipeline permutations on the bundled example. These runs test execution and implementation agreement on simulated inputs.
+
+## Checks recorded for the source release
+
+The original code package reported the following checks before packaging:
 
 - Native MATLAB R2023b synthetic training and full-pipeline permutation.
 - Native training privately compared with the current35-participant reference:
@@ -19,6 +34,3 @@ The delivered source passed these checks before packaging:
   partial-checkpoint resume and rejection of a mismatched resume configuration.
 - Archive members were limited to an explicit source/documentation allowlist;
   text was checked for private paths, credentials and study identifiers.
-
-No private inputs, model outputs, clinical values or individual validation tables
-are published in this release. Examples generate fresh synthetic draws at runtime.

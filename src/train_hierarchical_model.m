@@ -129,8 +129,11 @@ OUT.inner_scores = inner_scores;
 OUT.inner_nonzero = inner_nonzero;
 OUT.valid_inner = valid_inner;
 OUT.selected_inner_mse = selected_inner_mse;
+OUT.per_fold.ValidInnerN = valid_inner;
 if cfg.classify
     OUT.classification = classify_inner_youden(y,pred_fused,inner_scores);
+    OUT.per_fold.YoudenThreshold = OUT.classification.thresholds;
+    OUT.per_fold.BioPositive = OUT.classification.positive;
 end
 OUT.cfg = cfg;
 end

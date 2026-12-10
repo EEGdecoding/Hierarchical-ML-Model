@@ -11,6 +11,8 @@ if ~isfield(perm_cfg,'seed');perm_cfg.seed=20261121;end
 if ~isfield(perm_cfg,'verbose');perm_cfg.verbose=true;end
 B=perm_cfg.n_perm;assert(isscalar(B)&&B>=1&&B==floor(B));
 observed=train_hierarchical_model(roi_source,chan_source,model_cfg);
+assert(all(isfinite(observed.pred_fused)) && isfinite(observed.r), ...
+    'Full-pipeline testing requires a finite observed correlation and a prediction for every participant.');
 [xr,rid,rnames,rf,yr]=load_roi_cube(roi_source);
 [xc,cid,cnames,cf,yc]=load_channel_cube(chan_source);
 [~,rk]=normalize_subject_ids(rid,size(xr,1),"Sub");

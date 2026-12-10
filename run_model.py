@@ -43,6 +43,13 @@ def main():
     if a.synthetic:xr,xc,y,ids=synthetic(a.simulation_seed)
     elif a.input:xr,xc,y,ids=load_arrays(a.input)
     else:xr,xc,y,ids=load_cubes(a.roi,a.channels)
+    # The distributed MAT example and --synthetic use the same generated cohort.
+    # Compare the arrays and IDs so that arbitrary user files keep their provenance.
+    simulation_seed = a.simulation_seed if a.synthetic else None
+    if not a.synthetic and np.array_equal(ids, [f'SIM_{i:03d}' for i in range(1, 36)]):
+        if all(np.array_equal(actual, expected)
+               for actual, expected in zip((xr, xc, y, ids), synthetic())):
+            simulation_seed = 731021
     classify=not a.no_classification;started=time.monotonic()
     cache=build_cache(xr,xc);observed=fit(y,xr,xc,cache,classify)
     if not np.isfinite(observed['metrics']['Pearson_r']):raise RuntimeError('Nonfinite observed Pearson r.')
@@ -51,7 +58,7 @@ def main():
     sources=[package_root/'run_model.py']+sorted(engine.parent.glob('*.py'))
     plan=dict(N=35,ROIs=17,Channels=121,Bands=5,CV_levels=2,Outer_train_N=34,Inner_train_N=33,
         Permutations=a.permutations,Seed=a.seed,RNG='NumPy default_rng / PCG64',Classification=classify,
-        Synthetic=bool(a.synthetic),Simulation_seed=a.simulation_seed if a.synthetic else None,
+        Synthetic=simulation_seed is not None,Simulation_seed=simulation_seed,
         Input_fingerprint=fingerprint(xr,xc,y),Engine_SHA256=hashlib.sha256(engine.read_bytes()).hexdigest(),
         Source_SHA256={str(p.relative_to(package_root)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
         Versions=dict(Python=platform.python_version(),NumPy=np.__version__,SciPy=scipy.__version__,Numba=numba.__version__,h5py=h5py.__version__),
@@ -79,7 +86,7 @@ def main():
     np.savez_compressed(a.output/'observed_model_outputs.npz',OOF=observed['scores'],
         inner_scores=observed['inner_scores'],configuration=observed['configuration'],inner_nonzero=observed['inner_nonzero'])
     result=dict(Continuous_metrics=observed['metrics'],Valid_permutations=0,Failed_permutations=0,
-        Synthetic=bool(a.synthetic),N=35,CV_levels=2)
+        Synthetic=simulation_seed is not None,N=35,CV_levels=2)
     if classify:result['Classification_metrics']=observed['classification']
     print(json.dumps({'Observed':result}),flush=True)
     B=a.permutations

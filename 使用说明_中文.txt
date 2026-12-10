@@ -1,30 +1,17 @@
 论文题目：Accelerated Continuous Theta-Burst Stimulation for Adolescent Depression: A Randomized Trial and an EEG Signature of Treatment Response
 
-本包可作为GitHub仓库根目录的代码更新，包含：
-1. MATLAB R2023b参考实现：两层nested LOSO、原ROI/MSE/LASSO规则。
-2. 同一内层预测学习Youden阈值；所有外层测试结局均排除在学习之外。
-3. 完整全流程置换：每次重新选频段、ROI、lambda，重新训练及生成OOF；启用分类时也重新学习阈值。
-4. 连续Pearson r双侧plus-one p；分类平衡准确率单侧plus-one p；默认5000次，种子20261121。
-5. 加速Python实现及依赖版本；不含locked模型或其应用部分。
+MATLAB 示例
+在 MATLAB 中将当前目录切换到仓库根目录，运行 run_example。需要 Statistics and Machine Learning Toolbox。
+脚本读取 example_data 中的 ROI 和通道两个 MAT 文件。二者均由固定随机种子 731021 生成，包含同一组 35 名模拟参与者，MATLAB 和 Python 可直接使用。
+结果写入 example_output，包括逐折预测表、通道入选频数表，以及 PNG、PDF 格式的预测散点图。逐折预测表包含训练折学到的 Youden 阈值和测试折分类。工作区中的 OUT 包含完整的交叉验证结果。
 
-包内全部为文本代码、说明和模拟数据生成器，没有患者数据文件、逐人预测、Bio标签、临床表、真实置换结果或训练系数。
+自己的数据与置换检验
+准备含 roi_data 和 channel_data 的两个特征文件，字段见 README。默认使用 delta 至 gamma 五个频段的 log10 相对功率和 Day-11 HAMD-17 改善百分比。分类的应答标准为改善至少 50%。
+运行 addpath('src') 后，使用 OUT = train_hierarchical_model(roi_mat, chan_mat, struct('classify', true)) 训练模型。只做连续预测时，将 classify 设为 false。
+P = run_full_pipeline_permutation(roi_mat, chan_mat, out_dir, 5000) 可执行全流程置换。每次重新选择 ROI、频段和惩罚参数，重新拟合模型并学习分类阈值。Pearson r 使用双侧检验，平衡准确率使用单侧检验。
 
-Python先测试模拟数据：
+可选的 Python 加速版
 python -m pip install -r requirements.txt
-python run_model.py --synthetic --permutations 2 --threads 2 --output outputs/synthetic_smoke
+python run_model.py --roi example_data/roi_feature_cube_example.mat --channels example_data/channel_feature_cube_example.mat --permutations 2 --output outputs/python_example
 
-真实数据运行：
-python run_model.py --input PRIVATE_INPUT.npz --permutations 5000 --threads 8 --output PRIVATE_OUTPUT
-
-也可使用原来的ROI/channel两个MAT特征文件：
-python run_model.py --roi PRIVATE_ROI.mat --channels PRIVATE_CHANNEL.mat --permutations 5000 --output PRIVATE_OUTPUT
-
-PRIVATE_*是占位符，需自行替换，真实输入及输出应保存在公开仓库外。
-加速实现限定35人、17 ROI、121 channel、5个相对功率频段，遇到其他维度会明确报错；MATLAB参考实现支持其他满足条件的维度。
-默认同时计算连续预测和Youden分类；只看连续预测可添加--no-classification；只训练不置换用--permutations 0。
-
-MATLAB：在解压目录运行run_example；它仅生成模拟数据。完整原生MATLAB置换较慢，推荐加速Python入口。
-Python的PCG64与MATLAB默认Twister随机数算法不同，同一个整数种子不代表完全相同的置换序列。当前研究的全流程置换序列采用Python默认入口。
-
-所有运行后生成的数据、结果和缓存均不在本ZIP中。上传时只上传本代码包内容；不要同时上传本地生成的outputs目录。
-现有仓库已经被Git追踪的文件不会因新增.gitignore自动消失，更新时需另行查看已追踪文件。
+Python 版要求 35 人、17 个 ROI、121 个通道和 5 个频段。--permutations 0 仅训练，--permutations 5000 用于完整检验，--no-classification 仅计算连续预测。MATLAB 与 Python 的求解器和默认置换随机数算法不同，请在同一实现中计算观测统计量和置换分布。

@@ -1,4 +1,4 @@
-# Data and generated outputs must remain outside the public source package.
+# Ignore private inputs and runtime outputs. Tracked examples contain only simulated records.
 outputs/
 example_output/
 example_data/
